@@ -25,14 +25,16 @@ const (
 // 保留标准 TLS exporter 供 MIO 认证；传输参数使用 Brave 首连样本中的数值。
 func quicClientConfig() *quic.Config {
 	return &quic.Config{
-		HandshakeIdleTimeout:           8 * time.Second,
-		InitialPacketSize:              1250,
-		MaxIdleTimeout:                 30 * time.Second,
+		HandshakeIdleTimeout: 8 * time.Second,
+		InitialPacketSize:    1250,
+		// 协商 idle timeout 取双方较小值。旧值 30s + KeepAlive 15s 在
+		// QoS 丢包下只有两次 PING 机会，丢了就整会话判死、所有流批量超时。
+		MaxIdleTimeout:                 60 * time.Second,
 		InitialStreamReceiveWindow:     6 << 20,
 		InitialConnectionReceiveWindow: 15 << 20,
 		MaxIncomingStreams:             100,
 		MaxIncomingUniStreams:          103,
-		KeepAlivePeriod:                15 * time.Second,
+		KeepAlivePeriod:                5 * time.Second,
 		MaxStreamReceiveWindow:         32 << 20,
 		MaxConnectionReceiveWindow:     64 << 20,
 		EnableDatagrams:                true,

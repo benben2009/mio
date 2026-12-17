@@ -20,6 +20,7 @@ type quicSession struct {
 	mux       *protocol.DatagramMux
 	closeOnce sync.Once
 	early     earlySupport
+	health    quicHealth
 }
 
 func (s *quicSession) Close() {

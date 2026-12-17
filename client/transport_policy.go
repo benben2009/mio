@@ -24,17 +24,23 @@ func (d *Dialer) openQUIC(ctx context.Context, session *quicSession, request pro
 		session.early.probe(session.conn.Context(), session.dialStream)
 	}
 
-	stream, err := session.conn.OpenStreamSync(ctx)
+	// 打开流只等 earlyOpenTimeout：流名额/窗口被坏链路占满时
+	// 不能等满 dialTimeLimit，超时即记失败并回退 TCP。
+	openCtx, cancel := context.WithTimeout(ctx, earlyOpenTimeout)
+	stream, err := session.conn.OpenStreamSync(openCtx)
+	cancel()
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		d.quicFailed(session)
+		d.noteQUICFailure(session)
 		return d.tcp.dial(ctx, request, d.early.Load())
 	}
 	conn, err := session.requestOnStream(ctx, stream, request, false)
-	if err != nil && session.conn.Context().Err() != nil {
-		d.quicFailed(session)
+	if err != nil {
+		d.noteQUICFailure(session)
+	} else {
+		session.health.recordSuccess()
 	}
 	return conn, err
 }

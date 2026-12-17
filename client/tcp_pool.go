@@ -16,6 +16,9 @@ const (
 	// 一条 TCP 连接上没有任何代理连接后，过 minSessionIdle 到 maxSessionIdle 之间的随机时长就关闭它。
 	minSessionIdle = 4 * time.Minute
 	maxSessionIdle = 6 * time.Minute
+	// TCP 建连失败（如握手被 RST）后的冷却期：期内新连接直接拿到
+	// 同一个错误快速失败，不再逐个重试握手排队。
+	tcpFailCooldown = 10 * time.Second
 )
 
 // tcpPool 让所有代理连接尽量复用同一条到服务端的 TCP 连接，就像浏览器对同一个 HTTP/2 站点只开一条连接。
@@ -27,6 +30,8 @@ type tcpPool struct {
 	mu       sync.Mutex
 	sessions []*tcpSession
 	dialing  *dialAttempt // 有协程正在新建连接时非 nil
+	lastFail time.Time
+	failErr  error
 }
 
 type tcpSession struct {
@@ -146,6 +151,11 @@ func (p *tcpPool) session(ctx context.Context) (*tcpSession, error) {
 				return session, nil
 			}
 		}
+		if p.failErr != nil && time.Since(p.lastFail) < tcpFailCooldown {
+			err := p.failErr
+			p.mu.Unlock()
+			return nil, err
+		}
 		attempt := p.dialing
 		if attempt == nil {
 			attempt = &dialAttempt{done: make(chan struct{})}
@@ -172,6 +182,12 @@ func (p *tcpPool) connect(attempt *dialAttempt) {
 	}
 	p.mu.Lock()
 	p.dialing = nil
+	if err != nil {
+		p.lastFail = time.Now()
+		p.failErr = err
+	} else {
+		p.failErr = nil
+	}
 	attempt.err = err
 	close(attempt.done)
 	p.mu.Unlock()
