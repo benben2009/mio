@@ -84,6 +84,20 @@ func (c *trackedConn) Close() error {
 	return err
 }
 
+func (c *trackedConn) CloseWrite() error {
+	if cw, ok := c.Conn.(interface{ CloseWrite() error }); ok {
+		return cw.CloseWrite()
+	}
+	return nil
+}
+
+func (c *trackedConn) CloseRead() error {
+	if cr, ok := c.Conn.(interface{ CloseRead() error }); ok {
+		return cr.CloseRead()
+	}
+	return nil
+}
+
 // quicSlot 是池中的一个位置：一条会话（或正在建立/退避等待重建）。
 // 每槽独立退避，一条会话坏掉只摘除该槽，其余会话继续服务。
 type quicSlot struct {

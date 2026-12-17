@@ -149,7 +149,10 @@ func (c *earlyConn) SetDeadline(t time.Time) error {
 }
 
 func (c *earlyConn) CloseWrite() error {
-	return c.Conn.(interface{ CloseWrite() error }).CloseWrite()
+	if cw, ok := c.Conn.(interface{ CloseWrite() error }); ok {
+		return cw.CloseWrite()
+	}
+	return nil
 }
 
 func (c *earlyConn) ReadFrom(r io.Reader) (int64, error) {
