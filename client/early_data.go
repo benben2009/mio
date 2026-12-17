@@ -170,8 +170,11 @@ func (c *earlyConn) WriteTo(w io.Writer) (int64, error) {
 // 连接目标时发生的错误可能在调用 Read 时返回。
 func (d *Dialer) DialEarly(ctx context.Context, target string) (net.Conn, error) {
 	d.early.Store(true)
-	session := d.selectedQUIC()
-	useTCP := d.transport == config.TransportTCP || (d.transport == config.TransportAuto && session == nil)
+	// 池中选活跃流最少且 early 已确认的会话；一条都没确认时
+	// 落入普通 Dial，由 openQUIC 触发各会话的 early 探测。
+	session := d.selectedEarlyQUIC()
+	useTCP := d.transport == config.TransportTCP ||
+		(d.transport == config.TransportAuto && d.selectedQUIC() == nil)
 	if d.ctx.Err() != nil || ctx.Err() != nil {
 		return d.Dial(ctx, target)
 	}
@@ -190,11 +193,13 @@ func (d *Dialer) DialEarly(ctx context.Context, target string) (net.Conn, error)
 				slog.Warn("outbound/mio: TCP early dial failed, falling back", "target", target, "err", err)
 			}
 		}
-	} else if session != nil && session.early.confirmed.Load() && session.conn.Context().Err() == nil {
+	} else if session != nil && session.alive() {
 		// OpenStreamSync 带超时等待流名额；旧代码用非阻塞 OpenStream，
 		// 失败后落入 Dial，Dial 里 OpenStreamSync 等满 dialTimeLimit(25s)。
+		release := session.acquire()
 		stream, openErr := session.conn.OpenStreamSync(openCtx)
 		if openErr != nil {
+			release()
 			if d.noteQUICFailure(session) {
 				return d.Dial(ctx, target)
 			}
@@ -203,11 +208,13 @@ func (d *Dialer) DialEarly(ctx context.Context, target string) (net.Conn, error)
 		var err error
 		conn, err = session.requestOnStream(openCtx, stream, protocol.StreamRequest{Target: target}, true)
 		if err != nil {
+			release()
 			if d.noteQUICFailure(session) {
 				return d.Dial(ctx, target)
 			}
 			return nil, err
 		}
+		conn = &trackedConn{Conn: conn, release: release}
 	}
 	if conn == nil {
 		return d.Dial(ctx, target)
@@ -215,7 +222,9 @@ func (d *Dialer) DialEarly(ctx context.Context, target string) (net.Conn, error)
 	early := &earlyConn{
 		Conn: conn, replyDeadline: time.Now().Add(earlyReplyTimeout),
 	}
-	if d.transport == config.TransportAuto && !useTCP {
+	if !useTCP {
+		// udp 模式同样做健康计数：坏会话摘除后由池退避重建，
+		// 新连接自动分配到其余会话。
 		early.onReplyInternal = func(err error) {
 			if err == nil {
 				session.health.recordSuccess()
@@ -231,9 +240,16 @@ func (d *Dialer) DialEarly(ctx context.Context, target string) (net.Conn, error)
 // noteQUICFailure 记录一次 QUIC 失败；连接已断或连续失败达阈值时
 // 降级该会话（quicFailed 负责摘除并安排重试），返回是否已降级。
 func (d *Dialer) noteQUICFailure(session *quicSession) bool {
-	if session.conn.Context().Err() != nil || session.health.recordFailure() {
+	if !session.alive() || session.health.recordFailure() {
 		d.quicFailed(session)
-		return d.selectedQUIC() != session
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		for _, slot := range d.slots {
+			if slot.session == session {
+				return false
+			}
+		}
+		return true
 	}
 	return false
 }

@@ -46,7 +46,7 @@ func NewSOCKS5(cfg config.Outbound) (*SOCKS5Node, error) {
 		ServerPort: cfg.ServerPort,
 		Dest:       cfg.Dest,
 		PublicKey:  publicKey,
-	}, cfg.Transport)}
+	}, cfg.Transport, cfg.QUICSessions)}
 	node.dialer.early.Store(true)
 	node.server = socks5.NewServer(
 		socks5.WithLogger(slogLogger{}),

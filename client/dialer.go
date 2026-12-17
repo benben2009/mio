@@ -28,20 +28,25 @@ type Dialer struct {
 	cancel    context.CancelFunc
 	early     atomic.Bool
 
-	mu         sync.Mutex
-	retryDelay time.Duration
-	retryTimer *time.Timer
-	quic       *quicSession
-	quicDial   *quicDialAttempt
+	mu          sync.Mutex
+	slots       []*quicSlot
+	poolChanged chan struct{}
+	lastQUICErr error
 }
 
 func NewDialer(peer protocol.Peer) *Dialer {
-	return newDialer(peer, config.TransportAuto)
+	return newDialer(peer, config.TransportAuto, DefaultQUICSessions)
 }
 
-func newDialer(peer protocol.Peer, transport config.Transport) *Dialer {
+// newDialer 创建拨号器。quicSessions 为 QUIC 会话池大小
+// （<=0 用默认值，1 为旧的单会话行为）。
+func newDialer(peer protocol.Peer, transport config.Transport, quicSessions int) *Dialer {
 	ctx, cancel := context.WithCancel(context.Background())
-	d := &Dialer{peer: peer, transport: transport, ctx: ctx, cancel: cancel}
+	d := &Dialer{peer: peer, transport: transport, ctx: ctx, cancel: cancel,
+		poolChanged: make(chan struct{})}
+	for range normalizeQUICSessions(quicSessions) {
+		d.slots = append(d.slots, &quicSlot{})
+	}
 	d.tcp = newTCPPool(ctx, peer, &d.early)
 	return d
 }
@@ -59,13 +64,21 @@ func (d *Dialer) dial(ctx context.Context, request protocol.StreamRequest) (net.
 func (d *Dialer) Close() {
 	d.cancel()
 	d.mu.Lock()
-	if d.retryTimer != nil {
-		d.retryTimer.Stop()
+	var sessions []*quicSession
+	for _, slot := range d.slots {
+		if slot.retryTimer != nil {
+			slot.retryTimer.Stop()
+			slot.retryTimer = nil
+		}
+		if slot.session != nil {
+			sessions = append(sessions, slot.session)
+			slot.session = nil
+		}
 	}
-	quic := d.quic
+	d.broadcastLocked()
 	d.mu.Unlock()
-	if quic != nil {
-		quic.Close()
+	for _, s := range sessions {
+		s.Close()
 	}
 	d.tcp.close()
 }

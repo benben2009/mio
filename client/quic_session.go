@@ -5,6 +5,8 @@ import (
 	"log/slog"
 	"net"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/apernet/quic-go"
 
@@ -12,7 +14,23 @@ import (
 	"github.com/orgmio/mio/protocol"
 )
 
+// DefaultQUICSessions 是 QUIC 会话池的默认大小。单条 QUIC 连接在
+// 丢包链路上所有流共享拥塞窗口，一条大流停滞会队头阻塞其余流；
+// 多条会话把流分散到独立的拥塞控制实例上。
+const DefaultQUICSessions = 4
+
+// MaxQUICSessions 是 quic_sessions 配置的上限，防止误配耗尽资源。
+const MaxQUICSessions = 16
+
+func normalizeQUICSessions(n int) int {
+	if n <= 0 {
+		return DefaultQUICSessions
+	}
+	return min(n, MaxQUICSessions)
+}
+
 // quicSession 是到服务端的一条长连接，每个代理连接占用其上的一个 stream。
+// 池中每条会话独立做 early 探测与健康计数，互不影响。
 type quicSession struct {
 	conn      *quic.Conn
 	transport *quic.Transport
@@ -21,79 +39,188 @@ type quicSession struct {
 	closeOnce sync.Once
 	early     earlySupport
 	health    quicHealth
+
+	// ctx 在连接关闭时取消；dial 成功后由 conn.Context() 赋值。
+	// 独立字段使池逻辑可在无真实连接时测试。
+	ctx context.Context
+	// active 是当前占用本会话的代理流数，分配时选最少者。
+	active atomic.Int64
+}
+
+func (s *quicSession) alive() bool {
+	return s.ctx == nil || s.ctx.Err() == nil
 }
 
 func (s *quicSession) Close() {
 	s.closeOnce.Do(func() {
-		s.conn.CloseWithError(0, "")
-		s.transport.Close()
-		s.udp.Close()
+		if s.conn != nil {
+			s.conn.CloseWithError(0, "")
+		}
+		if s.transport != nil {
+			s.transport.Close()
+		}
+		if s.udp != nil {
+			s.udp.Close()
+		}
 	})
 }
 
-type quicDialAttempt struct {
-	done    chan struct{}
-	session *quicSession
-	err     error
+// acquire 登记一条新流占用本会话，返回释放函数（幂等）。
+// 成功建立的连接用 trackedConn 包装，Close 时自动释放。
+func (s *quicSession) acquire() func() {
+	s.active.Add(1)
+	var once sync.Once
+	return func() { once.Do(func() { s.active.Add(-1) }) }
 }
 
-func (d *Dialer) startQUICLocked() *quicDialAttempt {
-	if d.quic != nil && d.quic.conn.Context().Err() == nil {
-		done := make(chan struct{})
-		close(done)
-		return &quicDialAttempt{done: done, session: d.quic}
-	}
-	if d.quicDial == nil {
-		d.quicDial = &quicDialAttempt{done: make(chan struct{})}
-		go d.connectQUIC(d.quicDial)
-	}
-	return d.quicDial
+type trackedConn struct {
+	net.Conn
+	release func()
 }
 
-func (d *Dialer) quicSession(ctx context.Context) (*quicSession, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
+func (c *trackedConn) Close() error {
+	err := c.Conn.Close()
+	c.release()
+	return err
+}
+
+// quicSlot 是池中的一个位置：一条会话（或正在建立/退避等待重建）。
+// 每槽独立退避，一条会话坏掉只摘除该槽，其余会话继续服务。
+type quicSlot struct {
+	session    *quicSession
+	dialing    bool
+	retryDelay time.Duration
+	retryTimer *time.Timer
+}
+
+// broadcastLocked 唤醒等待池状态变化的 goroutine。调用方须持有 d.mu。
+func (d *Dialer) broadcastLocked() {
+	close(d.poolChanged)
+	d.poolChanged = make(chan struct{})
+}
+
+// pickQUICLocked 返回活跃流最少的存活会话；preferEarly 时只在
+// early 已确认的会话中选。无可用会话返回 nil。调用方须持有 d.mu。
+func (d *Dialer) pickQUICLocked(preferEarly bool) *quicSession {
+	var best *quicSession
+	for _, slot := range d.slots {
+		s := slot.session
+		if s == nil || !s.alive() {
+			continue
+		}
+		if preferEarly && !s.early.confirmed.Load() {
+			continue
+		}
+		if best == nil || s.active.Load() < best.active.Load() {
+			best = s
+		}
 	}
-	d.mu.Lock()
-	if err := d.ctx.Err(); err != nil {
-		d.mu.Unlock()
-		return nil, err
+	return best
+}
+
+func (d *Dialer) poolSizeLocked() int {
+	n := 0
+	for _, slot := range d.slots {
+		if slot.session != nil && slot.session.alive() {
+			n++
+		}
 	}
-	attempt := d.startQUICLocked()
-	d.mu.Unlock()
-	select {
-	case <-attempt.done:
-		return attempt.session, attempt.err
-	case <-ctx.Done():
-		return nil, ctx.Err()
+	return n
+}
+
+// startPoolLocked 为所有空槽启动拨号（跳过退避中的槽）。
+// 调用方须持有 d.mu。
+func (d *Dialer) startPoolLocked() {
+	if d.ctx.Err() != nil {
+		return
+	}
+	for _, slot := range d.slots {
+		d.startSlotLocked(slot)
 	}
 }
 
-func (d *Dialer) connectQUIC(attempt *quicDialAttempt) {
+func (d *Dialer) startSlotLocked(slot *quicSlot) {
+	if slot.session != nil {
+		if slot.session.alive() {
+			return
+		}
+		// 连接已断但摘除回调还没跑：先清掉再重拨。
+		slot.session = nil
+	}
+	if slot.dialing || slot.retryTimer != nil {
+		return
+	}
+	slot.dialing = true
+	go d.connectQUIC(slot)
+}
+
+func (d *Dialer) connectQUIC(slot *quicSlot) {
 	session, err := dialQUIC(d.ctx, d.peer)
 	d.mu.Lock()
-	d.quicDial = nil
-	if err == nil && d.ctx.Err() == nil {
+	slot.dialing = false
+	if err == nil && d.ctx.Err() != nil {
+		err = d.ctx.Err()
+	}
+	if err == nil {
+		wasEmpty := d.poolSizeLocked() == 0
+		slot.session = session
+		slot.retryDelay = 0
+		d.lastQUICErr = nil
 		if d.early.Load() {
 			session.early.probe(session.conn.Context(), session.dialStream)
 		}
-		d.quic = session
-		attempt.session = session
-		d.retryDelay = 0
-		if d.transport == config.TransportAuto {
-			context.AfterFunc(session.conn.Context(), func() { d.quicFailed(session) })
+		context.AfterFunc(session.conn.Context(), func() { d.quicFailed(session) })
+		if wasEmpty && d.transport == config.TransportAuto {
 			slog.Info("outbound/mio: transport selected", "transport", "QUIC")
 		}
-	} else if err == nil {
-		err = d.ctx.Err()
+		slog.Info("outbound/mio: QUIC pool session ready", "pool", d.poolSizeLocked(), "of", len(d.slots))
+	} else {
+		d.lastQUICErr = err
+		d.scheduleRetryLocked(slot)
 	}
-	if err != nil {
-		d.scheduleRetryLocked()
-	}
-	attempt.err = err
-	close(attempt.done)
+	d.broadcastLocked()
 	d.mu.Unlock()
 	if err != nil && session != nil {
 		session.Close()
+	}
+}
+
+// waitQUICSession 启动池并等待至少一条会话可用（udp 模式与
+// auto 模式 TCP 失败后的回退共用）。全部槽都在退避且无会话时
+// 返回最近一次拨号错误，不无限等待。
+func (d *Dialer) waitQUICSession(ctx context.Context) (*quicSession, error) {
+	for {
+		d.mu.Lock()
+		if err := d.ctx.Err(); err != nil {
+			d.mu.Unlock()
+			return nil, err
+		}
+		if s := d.pickQUICLocked(false); s != nil {
+			d.mu.Unlock()
+			return s, nil
+		}
+		d.startPoolLocked()
+		dialing := false
+		for _, slot := range d.slots {
+			if slot.dialing {
+				dialing = true
+				break
+			}
+		}
+		if !dialing {
+			err := d.lastQUICErr
+			d.mu.Unlock()
+			if err == nil {
+				err = context.DeadlineExceeded
+			}
+			return nil, err
+		}
+		changed := d.poolChanged
+		d.mu.Unlock()
+		select {
+		case <-changed:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
 	}
 }

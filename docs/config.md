@@ -62,6 +62,7 @@ socks5_udp = false
 server = "1.1.1.1"
 server_port = 443
 transport = "auto"
+quic_sessions = 4
 dest = "one.one.one.one"
 public_key = "mio keygen 输出的 PublicKey"
 ```
@@ -86,7 +87,9 @@ public_key = "mio keygen 输出的 PublicKey"
 
 默认为 `"auto"`：客户端先通过 TCP 握手承载首包，同时在后台探测并认证 QUIC（UDP）会话；成功后新进来的代理请求（无论内层是 TCP 还是 UDP）自动升级走 QUIC，遇到 UDP 限速或断流时自动回退到 TCP。
 
-`"tcp"` 强制外层只走 TCP，`"udp"` 强制外层只走 UDP 上的 QUIC。
+"tcp"` 强制外层只走 TCP，`"udp"` 强制外层只走 UDP 上的 QUIC。
+
+`quic_sessions`：选填，默认 `4`，范围 1–16。QUIC 会话池大小：客户端与服务端之间保持多条 QUIC 连接，新请求分配到活跃流最少的连接，避免单条连接在丢包链路上队头阻塞所有流。每条连接独立做健康检测，坏的会被摘除并退避重建。填 `1` 为单连接旧行为。`transport = "tcp"` 时此项不生效。
 
 `dest`：伪装目标地址，可以是域名或IP地址。
 

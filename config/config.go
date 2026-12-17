@@ -66,6 +66,8 @@ type Outbound struct {
 	Dest            string    `toml:"dest"`
 	PublicKey       string    `toml:"public_key"`
 	Transport       Transport `toml:"transport"`
+	// QUICSessions 是 QUIC 会话池大小，0 表示默认 4，1 为单会话旧行为。
+	QUICSessions int `toml:"quic_sessions"`
 }
 
 func Load(path string) (Config, error) {
@@ -159,6 +161,9 @@ func (cfg *Config) validateClient() error {
 	}
 	if _, err := protocol.ParsePublicKey(out.PublicKey); err != nil {
 		return fmt.Errorf("[outbounds].public_key: %w", err)
+	}
+	if out.QUICSessions < 0 || out.QUICSessions > 16 {
+		return errors.New("[outbounds].quic_sessions must be between 0 (default 4) and 16")
 	}
 	return nil
 }

@@ -130,7 +130,7 @@ func dialQUICAddress(ctx context.Context, peer protocol.Peer, ip net.IPAddr) (*q
 
 	slog.InfoContext(ctx, "outbound/mio: QUIC handshake complete, starting mio authentication", "peer", addr.String())
 	congestion.UseCubo(conn)
-	session := &quicSession{conn: conn, transport: transport, udp: udp}
+	session := &quicSession{conn: conn, transport: transport, udp: udp, ctx: conn.Context()}
 	if err := session.authenticate(ctx, peer.PublicKey); err != nil {
 		session.Close()
 		return nil, fmt.Errorf("quic auth failed (wrong public key, or incompatible with local mio protocol %s): %w", protocol.Version, err)
