@@ -41,8 +41,12 @@ func quicClientConfig() *quic.Config {
 	}
 }
 
-func dialQUIC(ctx context.Context, peer protocol.Peer) (_ *quicSession, err error) {
-	address := net.JoinHostPort(peer.Server, strconv.Itoa(peer.ServerPort))
+// dialQUIC 在指定目的端口上建 QUIC 会话（端口跳跃时每会话不同端口）。
+func dialQUIC(ctx context.Context, peer protocol.Peer, port int) (_ *quicSession, err error) {
+	if port == 0 {
+		port = peer.ServerPort
+	}
+	address := net.JoinHostPort(peer.Server, strconv.Itoa(port))
 	started := time.Now()
 
 	slog.InfoContext(ctx, "outbound/mio: QUIC (UDP) dialing", "peer", address)
@@ -86,7 +90,7 @@ func dialQUIC(ctx context.Context, peer protocol.Peer) (_ *quicSession, err erro
 		}
 		budget := min(remaining, max(8*time.Second, remaining/time.Duration(len(addrs)-i)))
 		attempt, stop := context.WithTimeout(dialCtx, budget)
-		session, err := dialQUICAddress(attempt, peer, ip)
+		session, err := dialQUICAddress(attempt, peer, ip, port)
 		stop()
 		if err == nil {
 			return session, nil
@@ -96,8 +100,8 @@ func dialQUIC(ctx context.Context, peer protocol.Peer) (_ *quicSession, err erro
 	return nil, failures
 }
 
-func dialQUICAddress(ctx context.Context, peer protocol.Peer, ip net.IPAddr) (*quicSession, error) {
-	addr := &net.UDPAddr{IP: ip.IP, Port: peer.ServerPort, Zone: ip.Zone}
+func dialQUICAddress(ctx context.Context, peer protocol.Peer, ip net.IPAddr, port int) (*quicSession, error) {
+	addr := &net.UDPAddr{IP: ip.IP, Port: port, Zone: ip.Zone}
 	network := "udp6"
 	if ip.IP.To4() != nil {
 		network = "udp4"

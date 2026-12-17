@@ -24,64 +24,97 @@ const (
 	maxUnauthQUICConns       = 64
 )
 
-// startQUIC 在与 TCP 相同的端口上监听 UDP：带有效标记的流量由 quic-go 处理，其余转发给真站。
+// quicEndpoint 是一个 UDP 端口上的 demux + QUIC listener。
+type quicEndpoint struct {
+	sock      *net.UDPConn
+	demux     *demux
+	transport *quic.Transport
+	listener  *quic.Listener
+	demuxDone chan struct{}
+}
+
+// startQUIC 在 UDP 端口上监听：带有效标记的流量由 quic-go 处理，其余转发给真站。
+// 配了 listen_port_range 时范围内每端口各起一个 endpoint（端口跳跃），
+// 共用证书、ReplayCache 与未认证上限；TCP 仍只听 listen_port。
 // 监听成功后返回接受连接的循环，由调用方运行，直到 ctx 结束。
 func (s *Server) startQUIC(ctx context.Context) (func() error, error) {
-	address := net.JoinHostPort(s.cfg.Listen, strconv.Itoa(s.cfg.ListenPort))
-	udpAddr, err := net.ResolveUDPAddr("udp", address)
-	if err != nil {
-		return nil, err
-	}
-	sock, err := net.ListenUDP("udp", udpAddr)
-	if err != nil {
-		return nil, err
-	}
 	cert, err := selfSignedCert(s.cfg.Dest)
 	if err != nil {
-		sock.Close()
 		return nil, err
 	}
-
-	d := newDemux(sock, s.key.PublicKey(), net.JoinHostPort(s.cfg.Dest, strconv.Itoa(s.cfg.DestPort)))
-
-	transport := &quic.Transport{Conn: d.virtual}
-	listener, err := transport.Listen(&tls.Config{
-		Certificates: []tls.Certificate{cert},
-		NextProtos:   []string{"h3"},
-		MinVersion:   tls.VersionTLS13,
-	}, &quic.Config{
-		HandshakeIdleTimeout: quicHandshakeIdleTimeout,
-		MaxIdleTimeout:       60 * time.Second,
-		// 窗口在建连时由 Config 决定、认证后无法放大，只能靠 auto-tuning 在 Initial→Max 间增长；
-		// 取小 Initial 限制未认证连接的内存占用，Max 8MB 在 105ms RTT 下单连接上限约 76Mbps，够用。
-		InitialStreamReceiveWindow:     256 << 10,
-		MaxStreamReceiveWindow:         4 << 20,
-		InitialConnectionReceiveWindow: 1 << 20,
-		MaxConnectionReceiveWindow:     8 << 20,
-		MaxIncomingStreams:             protocol.MaxSessionStreams,
-		MaxIncomingUniStreams:          -1, // 协议不使用单向流
-		EnableDatagrams:                true,
-	})
-	if err != nil {
-		sock.Close()
-		return nil, err
-	}
-	slog.Info("inbound/mio: udp server started at " + sock.LocalAddr().String())
+	replay := quicauth.NewReplayCache(s.key.PublicKey())
+	dest := net.JoinHostPort(s.cfg.Dest, strconv.Itoa(s.cfg.DestPort))
+	ports := s.cfg.QUICPorts()
 
 	ctx, cancel := context.WithCancel(ctx)
+	var endpoints []*quicEndpoint
+	closeAll := func() {
+		for _, ep := range endpoints {
+			ep.sock.Close()
+			ep.demux.virtual.Close()
+			ep.listener.Close()
+			ep.transport.Close()
+		}
+		for _, ep := range endpoints {
+			<-ep.demuxDone
+		}
+	}
+	for _, port := range ports {
+		address := net.JoinHostPort(s.cfg.Listen, strconv.Itoa(port))
+		udpAddr, err := net.ResolveUDPAddr("udp", address)
+		if err != nil {
+			cancel()
+			closeAll()
+			return nil, err
+		}
+		sock, err := net.ListenUDP("udp", udpAddr)
+		if err != nil {
+			cancel()
+			closeAll()
+			return nil, err
+		}
+		d := newDemuxWithReplay(sock, replay, dest)
+		transport := &quic.Transport{Conn: d.virtual}
+		listener, err := transport.Listen(&tls.Config{
+			Certificates: []tls.Certificate{cert},
+			NextProtos:   []string{"h3"},
+			MinVersion:   tls.VersionTLS13,
+		}, &quic.Config{
+			HandshakeIdleTimeout: quicHandshakeIdleTimeout,
+			MaxIdleTimeout:       60 * time.Second,
+			// 窗口在建连时由 Config 决定、认证后无法放大，只能靠 auto-tuning 在 Initial→Max 间增长；
+			// 取小 Initial 限制未认证连接的内存占用，Max 8MB 在 105ms RTT 下单连接上限约 76Mbps，够用。
+			InitialStreamReceiveWindow:     256 << 10,
+			MaxStreamReceiveWindow:         4 << 20,
+			InitialConnectionReceiveWindow: 1 << 20,
+			MaxConnectionReceiveWindow:     8 << 20,
+			MaxIncomingStreams:             protocol.MaxSessionStreams,
+			MaxIncomingUniStreams:          -1, // 协议不使用单向流
+			EnableDatagrams:                true,
+		})
+		if err != nil {
+			sock.Close()
+			cancel()
+			closeAll()
+			return nil, err
+		}
+		ep := &quicEndpoint{sock: sock, demux: d, transport: transport, listener: listener, demuxDone: make(chan struct{})}
+		endpoints = append(endpoints, ep)
+		go func() {
+			defer close(ep.demuxDone)
+			d.run(ctx)
+		}()
+	}
+	if len(ports) == 1 {
+		slog.Info("inbound/mio: udp server started at " + endpoints[0].sock.LocalAddr().String())
+	} else {
+		slog.Info("inbound/mio: udp server started (port hopping)", "ports", ports[0], "to", ports[len(ports)-1], "count", len(ports))
+	}
+
 	done := make(chan struct{})
-	demuxDone := make(chan struct{})
-	go func() {
-		defer close(demuxDone)
-		d.run(ctx)
-	}()
 	go func() {
 		<-ctx.Done()
-		sock.Close()
-		d.virtual.Close()
-		listener.Close()
-		transport.Close()
-		<-demuxDone
+		closeAll()
 		close(done)
 	}()
 	s.closeQUIC = func() {
@@ -93,22 +126,38 @@ func (s *Server) startQUIC(ctx context.Context) (func() error, error) {
 		var clients sync.WaitGroup
 		defer clients.Wait()
 		defer cancel()
-		var backoff acceptutil.Backoff
-		for {
-			conn, err := listener.Accept(ctx)
-			if err != nil {
-				if ctx.Err() != nil {
-					return nil
+		errCh := make(chan error, len(endpoints))
+		for _, ep := range endpoints {
+			go func(ep *quicEndpoint) {
+				var backoff acceptutil.Backoff
+				for {
+					conn, err := ep.listener.Accept(ctx)
+					if err != nil {
+						if ctx.Err() != nil {
+							errCh <- nil
+							return
+						}
+						if backoff.Wait(ctx, err) {
+							continue
+						}
+						errCh <- err
+						return
+					}
+					backoff.Reset()
+					release := unauthQUIC.track(func() { conn.CloseWithError(0, "") })
+					clients.Go(func() { s.handleQUIC(ctx, conn, release) })
 				}
-				if backoff.Wait(ctx, err) {
-					continue
-				}
-				return err
-			}
-			backoff.Reset()
-			release := unauthQUIC.track(func() { conn.CloseWithError(0, "") })
-			clients.Go(func() { s.handleQUIC(ctx, conn, release) })
+			}(ep)
 		}
+		// 任一端口 accept 永久失败即整体退出（ctx 取消时各端口返回 nil）。
+		var firstErr error
+		for range endpoints {
+			if err := <-errCh; err != nil && firstErr == nil {
+				firstErr = err
+				cancel()
+			}
+		}
+		return firstErr
 	}, nil
 }
 

@@ -41,9 +41,12 @@ func NewSOCKS5(cfg config.Outbound) (*SOCKS5Node, error) {
 	if err != nil {
 		return nil, err
 	}
+	portRange, _ := config.ParsePortRange(cfg.ServerPortRange) // 已在配置校验阶段验证
 	node := &SOCKS5Node{config: cfg, dialer: newDialer(protocol.Peer{
 		Server:     cfg.Server,
 		ServerPort: cfg.ServerPort,
+		QUICPortLo: portRange.Lo,
+		QUICPortHi: portRange.Hi,
 		Dest:       cfg.Dest,
 		PublicKey:  publicKey,
 	}, cfg.Transport, cfg.QUICSessions)}

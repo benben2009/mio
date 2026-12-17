@@ -3,6 +3,7 @@ package client
 import (
 	"context"
 	"log/slog"
+	"math/rand/v2"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -45,6 +46,8 @@ type quicSession struct {
 	ctx context.Context
 	// active 是当前占用本会话的代理流数，分配时选最少者。
 	active atomic.Int64
+	// port 是本会话的目的端口（端口跳跃时各会话不同）。
+	port int
 }
 
 func (s *quicSession) alive() bool {
@@ -105,6 +108,47 @@ type quicSlot struct {
 	dialing    bool
 	retryDelay time.Duration
 	retryTimer *time.Timer
+	// reservedPort 是正在拨号的会话预占的目的端口，避免池内撞端口；
+	// lastPort 是上一条会话用过的端口，重建时尽量换新端口。
+	reservedPort int
+	lastPort     int
+}
+
+// pickQUICPortLocked 为一条新会话选目的端口：未配跳跃范围用 ServerPort；
+// 配了范围则在范围内随机选，避开池内已用/预占端口与本槽上一端口
+// （范围比池小时退化为随机选、仍避开上一端口）。调用方须持有 d.mu。
+func (d *Dialer) pickQUICPortLocked(slot *quicSlot) int {
+	lo, hi := d.peer.QUICPortLo, d.peer.QUICPortHi
+	if lo <= 0 || hi < lo {
+		return d.peer.ServerPort
+	}
+	used := make(map[int]bool)
+	for _, other := range d.slots {
+		if other.session != nil && other.session.port != 0 {
+			used[other.session.port] = true
+		}
+		if other.reservedPort != 0 {
+			used[other.reservedPort] = true
+		}
+	}
+	var candidates []int
+	for port := lo; port <= hi; port++ {
+		if !used[port] && port != slot.lastPort {
+			candidates = append(candidates, port)
+		}
+	}
+	if len(candidates) == 0 {
+		// 范围已被池占满：至少换一个不同于上一条的端口。
+		for port := lo; port <= hi; port++ {
+			if port != slot.lastPort {
+				candidates = append(candidates, port)
+			}
+		}
+	}
+	if len(candidates) == 0 {
+		return lo
+	}
+	return candidates[rand.IntN(len(candidates))]
 }
 
 // broadcastLocked 唤醒等待池状态变化的 goroutine。调用方须持有 d.mu。
@@ -165,18 +209,22 @@ func (d *Dialer) startSlotLocked(slot *quicSlot) {
 		return
 	}
 	slot.dialing = true
-	go d.connectQUIC(slot)
+	slot.reservedPort = d.pickQUICPortLocked(slot)
+	go d.connectQUIC(slot, slot.reservedPort)
 }
 
-func (d *Dialer) connectQUIC(slot *quicSlot) {
-	session, err := dialQUIC(d.ctx, d.peer)
+func (d *Dialer) connectQUIC(slot *quicSlot, port int) {
+	session, err := dialQUIC(d.ctx, d.peer, port)
 	d.mu.Lock()
 	slot.dialing = false
+	slot.reservedPort = 0
+	slot.lastPort = port
 	if err == nil && d.ctx.Err() != nil {
 		err = d.ctx.Err()
 	}
 	if err == nil {
 		wasEmpty := d.poolSizeLocked() == 0
+		session.port = port
 		slot.session = session
 		slot.retryDelay = 0
 		d.lastQUICErr = nil

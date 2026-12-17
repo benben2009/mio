@@ -61,6 +61,7 @@ socks_listen_port = 10808
 socks5_udp = false
 server = "1.1.1.1"
 server_port = 443
+server_port_range = "61443-61542"
 transport = "auto"
 quic_sessions = 4
 dest = "one.one.one.one"
@@ -81,7 +82,9 @@ public_key = "mio keygen 输出的 PublicKey"
 
 `server`：远端服务器地址。
 
-`server_port`：远端服务器端口。
+`server_port`：远端服务器端口。TCP 始终走此端口。
+
+`server_port_range`：选填，如 `"61443-61542"`（最多 256 个端口）。QUIC 端口跳跃：会话池每条会话随机选范围内不同目的端口建连、重建时换新端口，绕开运营商按目的 IP:端口的总带宽限速。服务端须同步配置 `listen_port_range` 并放行该范围 UDP。不填则 QUIC 也走 `server_port`（旧行为）。
 
 `transport`：选填。控制 mio 客户端到服务端之间的**外层隧道传输协议**（与被代理的应用流量是 TCP 还是 UDP 无关）。
 
@@ -102,7 +105,8 @@ public_key = "mio keygen 输出的 PublicKey"
 ```toml
 [inbounds]
 listen = "0.0.0.0"
-listen_port = 443
+listen_port = 61443
+listen_port_range = "61443-61542"
 transport = "auto"
 dest = "one.one.one.one"
 dest_port = 443
@@ -115,7 +119,9 @@ private_key = "mio keygen 输出的 PrivateKey"
 
 `listen`：服务端监听的IP地址。
 
-`listen_port`：服务端监听端口。启用两种传输时，TCP 和 UDP 使用相同的端口号。
+`listen_port`：服务端监听端口。TCP 始终只听此端口；未配 `listen_port_range` 时 UDP 也听此端口。
+
+`listen_port_range`：选填，如 `"61443-61542"`（最多 256 个端口）。UDP/QUIC 在范围内每端口监听（端口跳跃），共用同一认证与未认证上限；TCP 不受影响。客户端须同步配置 `server_port_range`，且防火墙需放行该范围 UDP 入站。范围越大 fd 占用越多，按需取 32–100 个即可。
 
 `transport`：选填。省略或设为 `"auto"` 时，服务端监听 TCP 和 UDP；UDP 不可用时继续提供 TCP。`"tcp"` 只监听 TCP，`"udp"` 只监听 UDP 并接受 QUIC 连接。
 

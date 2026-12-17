@@ -33,10 +33,16 @@ type demux struct {
 }
 
 func newDemux(sock *net.UDPConn, server *ecdh.PublicKey, dest string) *demux {
+	return newDemuxWithReplay(sock, quicauth.NewReplayCache(server), dest)
+}
+
+// newDemuxWithReplay 允许多个端口的 demux 共用同一 ReplayCache，
+// 防止同一 marker 在不同端口各重放一次。
+func newDemuxWithReplay(sock *net.UDPConn, replay *quicauth.ReplayCache, dest string) *demux {
 	d := &demux{
 		sock:     sock,
 		destName: dest,
-		replay:   quicauth.NewReplayCache(server),
+		replay:   replay,
 		virtual:  newVirtualConn(sock),
 		flows:    make(map[netip.AddrPort]*flow),
 	}
