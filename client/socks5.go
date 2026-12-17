@@ -10,6 +10,7 @@ import (
 	"sync"
 
 	"github.com/orgmio/mio/config"
+	"github.com/orgmio/mio/internal/acceptutil"
 	"github.com/orgmio/mio/protocol"
 	"github.com/things-go/go-socks5"
 )
@@ -129,14 +130,19 @@ func (node *SOCKS5Node) Serve(ctx context.Context) error {
 	stop := context.AfterFunc(ctx, func() { listener.Close() })
 	defer stop()
 
+	var backoff acceptutil.Backoff
 	for {
 		conn, err := listener.Accept()
 		if err != nil {
 			if ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
 				return nil
 			}
+			if backoff.Wait(ctx, err) {
+				continue
+			}
 			return err
 		}
+		backoff.Reset()
 		slog.Info("inbound/socks: inbound connection from " + conn.RemoteAddr().String())
 		workers.Go(func() {
 			stop := context.AfterFunc(node.dialer.ctx, func() { conn.Close() })

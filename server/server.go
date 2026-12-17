@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/orgmio/mio/config"
+	"github.com/orgmio/mio/internal/acceptutil"
 	"github.com/orgmio/mio/protocol"
 )
 
@@ -31,6 +32,7 @@ type Server struct {
 	key         *ecdh.PrivateKey
 	dialContext func(ctx context.Context, network, address string) (net.Conn, error)
 	unauthTCP   *unauthTracker
+	sessions    *sessionLimiter
 
 	listener  net.Listener
 	closeQUIC func()
@@ -55,6 +57,7 @@ func New(cfg config.Inbound) (*Server, error) {
 		cfg:       cfg,
 		key:       key,
 		unauthTCP: newUnauthTracker(maxUnauthRelays),
+		sessions:  newSessionLimiter(),
 	}, nil
 }
 
@@ -129,14 +132,19 @@ func (s *Server) Serve(ctx context.Context) error {
 	stop := context.AfterFunc(ctx, func() { listener.Close() })
 	defer stop()
 
+	var backoff acceptutil.Backoff
 	for {
 		conn, err := listener.Accept()
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil
 			}
+			if backoff.Wait(ctx, err) {
+				continue
+			}
 			return err
 		}
+		backoff.Reset()
 		workers.Go(func() { s.serve(ctx, conn) })
 	}
 }
@@ -165,6 +173,13 @@ func (s *Server) serve(ctx context.Context, client net.Conn) {
 		slog.Debug("inbound/mio: connection from " + client.RemoteAddr().String() + " ended without authentication")
 		return
 	}
+	releaseSession, ok := s.sessions.acquire(remoteIP(client.RemoteAddr()))
+	if !ok {
+		slog.Warn("inbound/mio: tcp session limit reached", "remote", client.RemoteAddr().String())
+		session.Close()
+		return
+	}
+	defer releaseSession()
 	session.SetIdleTimeout(sessionIdleTimeout)
 	// 一条认证过的连接上可以有多条流，每条流是一个代理请求。
 	ctx, cancel := context.WithCancel(ctx)

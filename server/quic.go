@@ -13,6 +13,7 @@ import (
 
 	"github.com/apernet/quic-go"
 
+	"github.com/orgmio/mio/internal/acceptutil"
 	"github.com/orgmio/mio/protocol"
 	"github.com/orgmio/mio/protocol/congestion"
 	"github.com/orgmio/mio/protocol/quicauth"
@@ -20,7 +21,7 @@ import (
 
 const (
 	quicHandshakeIdleTimeout = 8 * time.Second
-	maxUnauthQUICConns       = 256
+	maxUnauthQUICConns       = 64
 )
 
 // startQUIC 在与 TCP 相同的端口上监听 UDP：带有效标记的流量由 quic-go 处理，其余转发给真站。
@@ -49,13 +50,16 @@ func (s *Server) startQUIC(ctx context.Context) (func() error, error) {
 		NextProtos:   []string{"h3"},
 		MinVersion:   tls.VersionTLS13,
 	}, &quic.Config{
-		HandshakeIdleTimeout:           quicHandshakeIdleTimeout,
-		MaxIdleTimeout:                 60 * time.Second,
-		InitialStreamReceiveWindow:     8 << 20,
-		MaxStreamReceiveWindow:         32 << 20,
-		InitialConnectionReceiveWindow: 16 << 20,
-		MaxConnectionReceiveWindow:     64 << 20,
-		MaxIncomingStreams:             1024,
+		HandshakeIdleTimeout: quicHandshakeIdleTimeout,
+		MaxIdleTimeout:       60 * time.Second,
+		// 窗口在建连时由 Config 决定、认证后无法放大，只能靠 auto-tuning 在 Initial→Max 间增长；
+		// 取小 Initial 限制未认证连接的内存占用，Max 8MB 在 105ms RTT 下单连接上限约 76Mbps，够用。
+		InitialStreamReceiveWindow:     256 << 10,
+		MaxStreamReceiveWindow:         4 << 20,
+		InitialConnectionReceiveWindow: 1 << 20,
+		MaxConnectionReceiveWindow:     8 << 20,
+		MaxIncomingStreams:             protocol.MaxSessionStreams,
+		MaxIncomingUniStreams:          -1, // 协议不使用单向流
 		EnableDatagrams:                true,
 	})
 	if err != nil {
@@ -89,14 +93,19 @@ func (s *Server) startQUIC(ctx context.Context) (func() error, error) {
 		var clients sync.WaitGroup
 		defer clients.Wait()
 		defer cancel()
+		var backoff acceptutil.Backoff
 		for {
 			conn, err := listener.Accept(ctx)
 			if err != nil {
 				if ctx.Err() != nil {
 					return nil
 				}
+				if backoff.Wait(ctx, err) {
+					continue
+				}
 				return err
 			}
+			backoff.Reset()
 			release := unauthQUIC.track(func() { conn.CloseWithError(0, "") })
 			clients.Go(func() { s.handleQUIC(ctx, conn, release) })
 		}
@@ -117,6 +126,12 @@ func (s *Server) handleQUIC(ctx context.Context, conn *quic.Conn, releaseAuth fu
 		return
 	}
 	releaseAuth()
+	releaseSession, ok := s.sessions.acquire(remoteIP(conn.RemoteAddr()))
+	if !ok {
+		slog.Warn("inbound/mio: quic session limit reached", "remote", conn.RemoteAddr().String())
+		return
+	}
+	defer releaseSession()
 	mux := protocol.NewDatagramMux(conn)
 	streams.Go(func() { mux.Run(ctx) })
 	for {
